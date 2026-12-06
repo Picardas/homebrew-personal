@@ -4,41 +4,183 @@ on:
   workflow_dispatch:
     inputs:
       casks:
-        description: Custom list of casks to livecheck and bump if outdated
+        description: Space-separated list of casks to livecheck and bump (leave empty for all casks in tap)
         required: false
+        type: string
   schedule:
-    # Every day at 00:23
+    # Every day at 00:23 UTC
     - cron: "23 0 * * *"
 
-permissions:
-  contents: read
+concurrency:
+  group: autobump-${{ inputs.casks && github.run_id || 'scheduled' }}
+  cancel-in-progress: true
+
+permissions: {}
 
 jobs:
   autobump:
-    runs-on: macos-latest
+    runs-on: macos-26
+    timeout-minutes: 15
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
-      - name: Configure Git user
-        uses: Homebrew/actions/git-user-config@main
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          username: Picardas-Bot
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Set up Homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@main
-
-      - name: Set up commit signing
-        uses: Homebrew/actions/setup-commit-signing@main
+        uses: Homebrew/actions/setup-homebrew@61b401267256bb9c047d6d1481b176d5772a0ba7 # 2026.11.23.1
         with:
-          signing_key: ${{ secrets.BOT_SSH_SIGNING_KEY }}
+          token: ${{ steps.app-token.outputs.token }}
 
-      - name: Bump packages
-        id: bump
-        uses: Homebrew/actions/bump-packages@main
+      - name: Trust tap
+        run: brew trust --tap picardas/personal
+
+      - name: Cache Homebrew Bundler RubyGems
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          token: ${{ secrets.REPO_WORKFLOW_TOKEN }}
-          casks: >
-            picardas-git-credential-manager
-          fork: false
+          path: ${{ steps.set-up-homebrew.outputs.gems-path }}
+          key: macos-26-rubygems-${{ steps.set-up-homebrew.outputs.gems-hash }}
+          restore-keys: macos-26-rubygems-
+
+      - name: Bump outdated casks and open signed PRs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          HOMEBREW_GITHUB_API_TOKEN: ${{ steps.app-token.outputs.token }}
+          HOMEBREW_DEVELOPER: "1"
+          INPUT_CASKS: ${{ inputs.casks }}
+          REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          TAP: picardas/personal
+        run: |
+          set -euo pipefail
+
+          tap_dir="$(brew --repository "$TAP")"
+          base_sha="$(git -C "$tap_dir" rev-parse HEAD)"
+
+          livecheck_args=(--cask --newer-only --json --full-name --quiet)
+          if [[ -n "${INPUT_CASKS// /}" ]]; then
+            normalized_input="${INPUT_CASKS//,/ }"
+            read -r -a requested_casks <<< "$normalized_input"
+            for cask in "${requested_casks[@]}"; do
+              if [[ "$cask" == */* ]]; then
+                livecheck_args+=("$cask")
+              else
+                livecheck_args+=("${TAP}/${cask}")
+              fi
+            done
+          else
+            livecheck_args+=(--tap="$TAP")
+          fi
+
+          livecheck_json="$(brew livecheck "${livecheck_args[@]}")"
+          outdated="$(jq -r '
+            .[]
+            | select((.version.outdated // false) == true and (.version.latest // "") != "")
+            | "\(.cask)\t\(.version.latest)"
+          ' <<< "$livecheck_json")"
+
+          if [[ -z "$outdated" ]]; then
+            echo "All checked casks are up to date."
+            exit 0
+          fi
+
+          while IFS=$'\t' read -r full_token new_version; do
+            [[ -z "$full_token" ]] && continue
+            token="${full_token##*/}"
+            branch="bump-${token}-${new_version}"
+
+            echo "Found update: ${full_token} -> ${new_version}"
+
+            existing_pr="$(gh pr list \
+              --repo "$REPO" \
+              --head "$branch" \
+              --state open \
+              --json number \
+              --jq '.[0].number // empty')"
+            if [[ -n "$existing_pr" ]]; then
+              echo "Open PR #${existing_pr} already exists for ${branch}; skipping."
+              continue
+            fi
+
+            if gh api "repos/${REPO}/git/ref/heads/${branch}" >/dev/null 2>&1; then
+              echo "Branch ${branch} already exists without an open PR; skipping."
+              continue
+            fi
+
+            git -C "$tap_dir" checkout -- .
+            brew bump-cask-pr --write-only --no-audit --version "$new_version" "$full_token"
+
+            additions_json="[]"
+            while IFS= read -r rel_path; do
+              [[ -z "$rel_path" ]] && continue
+              encoded="$(base64 < "${tap_dir}/${rel_path}" | tr -d '\n')"
+              additions_json="$(jq \
+                --arg path "$rel_path" \
+                --arg contents "$encoded" \
+                '. + [{path: $path, contents: $contents}]' \
+                <<< "$additions_json")"
+            done < <(git -C "$tap_dir" diff --name-only)
+
+            if [[ "$(jq 'length' <<< "$additions_json")" -eq 0 ]]; then
+              echo "No file modifications produced for ${full_token}; skipping."
+              continue
+            fi
+
+            gh api "repos/${REPO}/git/refs" \
+              -f ref="refs/heads/${branch}" \
+              -f sha="$base_sha" >/dev/null
+
+            commit_title="${token} ${new_version}"
+            if ! jq -n \
+              --arg repo "$REPO" \
+              --arg branch "$branch" \
+              --arg head_oid "$base_sha" \
+              --arg headline "$commit_title" \
+              --argjson additions "$additions_json" \
+              '{
+                query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid url } } }",
+                variables: {
+                  input: {
+                    branch: {
+                      repositoryNameWithOwner: $repo,
+                      branchName: $branch
+                    },
+                    expectedHeadOid: $head_oid,
+                    message: {
+                      headline: $headline
+                    },
+                    fileChanges: {
+                      additions: $additions
+                    }
+                  }
+                }
+              }' | gh api graphql --input - >/dev/null; then
+              gh api -X DELETE "repos/${REPO}/git/refs/heads/${branch}" >/dev/null 2>&1 || true
+              git -C "$tap_dir" checkout -- .
+              echo "::error::Failed to create signed API commit on ${branch}"
+              exit 1
+            fi
+
+            git -C "$tap_dir" checkout -- .
+
+            pr_url="$(gh pr create \
+              --repo "$REPO" \
+              --base "$BASE_BRANCH" \
+              --head "$branch" \
+              --title "$commit_title" \
+              --body "Automated cask update created with \`brew bump-cask-pr --write-only\` and signed via GitHub API.")"
+
+            echo "Created PR: ${pr_url}"
+
+            if ! gh pr merge "$pr_url" --repo "$REPO" --auto --merge --delete-branch; then
+              echo "::warning::Could not enable auto-merge on ${pr_url}. Ensure 'Allow auto-merge' and a required-checks ruleset are configured on ${BASE_BRANCH}."
+            fi
+          done <<< "$outdated"
